@@ -70,7 +70,7 @@ So `blood-load` is the slowest of the three, and against a very fast server it m
 - HTTP/1.1 only, and HTTPS needs TLS 1.3.
 - Blood's TLS and cryptography are unaudited. Do not send real passwords or keys through it.
 - Redirects are not followed; they are counted as answers.
-- Tested on macOS (Apple silicon) only so far.
+- Tested on Linux and macOS only.
 
 ## Tests
 
