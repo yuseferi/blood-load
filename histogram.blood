@@ -1,0 +1,63 @@
+namespace load
+
+/// Values below this are counted exactly; above it, each power of two is split into this many buckets.
+priv const SUB: u64 = 128
+
+/// Counts of nanosecond latencies. Every value is kept, rounded down by less than 1%, so the
+/// far tail is as trustworthy as the median and histograms from different workers add up exactly.
+pub struct Histogram { priv counts: Vec<u64>, pub count: u64, pub sum: u64, pub min: u64, pub max: u64 }
+
+pub fn Histogram.new() -> Histogram {
+    Histogram { counts: [], count: 0, sum: 0, min: 0, max: 0 }
+}
+
+priv fn bucket(v: u64) -> u64 {
+    let shift: u64 = 0
+    let top = v
+    while top >= SUB * 2 { top = top / 2; shift += 1 }
+    shift * SUB + top
+}
+
+/// The smallest value that lands in bucket `i`.
+priv fn floor_of(i: u64) -> u64 {
+    if i < SUB * 2 { return i }
+    let v = SUB + i % SUB
+    for _ in 1..(i / SUB) { v = v * 2 }
+    v
+}
+
+pub fn Histogram.add(mut h: Histogram, v: u64) {
+    let i = bucket(v)
+    if h.counts.len() <= i { h.counts.reserve(i + 1 - h.counts.len()) }
+    while h.counts.len() <= i { h.counts.push(0) }
+    h.counts[i] += 1
+    if h.count == 0 || v < h.min { h.min = v }
+    if v > h.max { h.max = v }
+    h.count += 1
+    h.sum += v
+}
+
+pub fn Histogram.merge(mut h: Histogram, other: Histogram) {
+    if other.count == 0 { return }
+    while h.counts.len() < other.counts.len() { h.counts.push(0) }
+    for i in 0..other.counts.len() { h.counts[i] += other.counts[i] }
+    if h.count == 0 || other.min < h.min { h.min = other.min }
+    if other.max > h.max { h.max = other.max }
+    h.count += other.count
+    h.sum += other.sum
+}
+
+/// The latency that `per_mille` out of every 1000 requests did not exceed.
+pub fn Histogram.percentile(h: Histogram, per_mille: u64) -> u64 {
+    if h.count == 0 { return 0 }
+    let want = (h.count * per_mille + 999) / 1000
+    let seen: u64 = 0
+    for i in 0..h.counts.len() {
+        seen += h.counts[i]
+        if seen >= want && seen > 0 {
+            let v = floor_of(i)
+            return if v < h.min { h.min } else { v }
+        }
+    }
+    h.max
+}

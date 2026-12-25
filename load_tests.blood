@@ -1,0 +1,71 @@
+namespace load
+
+test "every latency lands within 1% of its true value" {
+    for v in [0u64, 1, 127, 128, 255, 256, 257, 999, 65_535, 65_536, 1_234_567, 9_999_999_999] {
+        let f = floor_of(bucket(v))
+        assert f <= v
+        assert (v - f) * 100 <= v
+        assert bucket(f) == bucket(v)
+    }
+}
+
+test "buckets follow each other without gaps" {
+    for i in 1..3000 { assert bucket(floor_of(i) - 1) == i - 1 }
+}
+
+test "percentiles count the requests at or below them" {
+    let h = Histogram.new()
+    for v in 1..=100 { h.add(v) }
+    assert h.percentile(500) == 50
+    assert h.percentile(990) == 99
+    assert h.percentile(999) == 100
+    assert Histogram.new().percentile(500) == 0
+}
+
+test "merging workers equals one worker seeing everything" {
+    let all = Histogram.new()
+    let a = Histogram.new()
+    let b = Histogram.new()
+    for v in 1..2000 {
+        all.add(v * 977)
+        if v % 3 == 0 { a.add(v * 977) } else { b.add(v * 977) }
+    }
+    a.merge(b)
+    a.merge(Histogram.new())
+    assert a.count == all.count && a.sum == all.sum && a.min == all.min && a.max == all.max
+    for p in [1u64, 500, 900, 990, 999, 1000] { assert a.percentile(p) == all.percentile(p) }
+}
+
+test "headers split at the first colon" {
+    let (name, value) = header("X-Time:  10:30 ")?
+    assert name == "X-Time"
+    assert value == "10:30"
+    let bad = try header("nope")
+    assert bad is .Err(_)
+}
+
+test "hosts are found with and without ports, paths and brackets" {
+    assert host("http://localhost:8080/a:b") == "localhost"
+    assert host("https://example.com") == "example.com"
+    assert host("http://example.com?q=a/b") == "example.com"
+    assert host("http://[::1]:80/") == "::1"
+}
+
+test "methods are matched exactly" {
+    assert method("POST")? == http.Method.Post
+    let bad = try method("post")
+    assert bad is .Err(_)
+}
+
+test "decimals round and keep their zeros" {
+    assert fixed(1.005, 1) == "1.0"
+    assert fixed(0.0625, 3) == "0.063"
+    assert fixed(12.0, 2) == "12.00"
+    assert fixed(99.6, 0) == "100"
+}
+
+test "a run with no answers prints no latencies" {
+    let text = render(report(Tally.new(), "http://x/", 1, 1, 1_000_000_000))
+    assert text.contains("Requests   0")
+    assert !text.contains("Latency")
+}

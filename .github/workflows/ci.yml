@@ -1,0 +1,24 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: anomalyco/blood/.github/actions/setup-blood@e165c00f202f60da3de0d61bb2d003d487912325
+        with:
+          token: ${{ github.token }}
+      - run: blood lint
+      - run: blood check
+      - run: blood test
+      - run: blood build -o blood-load
+      - run: python3 e2e.py ./blood-load

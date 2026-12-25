@@ -1,0 +1,57 @@
+"""Checks a built blood-load against a server that keeps its own count."""
+import http.server, json, subprocess, sys, threading, time
+
+seen, lock = [], threading.Lock()
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def answer(self):
+        body = self.rfile.read(int(self.headers.get("content-length", 0)))
+        with lock: seen.append((self.command, self.headers.get("x-a"), body))
+        if self.path == "/slow": time.sleep(0.05)
+        self.send_response(503 if self.path == "/503" else 200)
+        self.send_header("content-length", "2")
+        if self.path == "/close":
+            self.send_header("connection", "close")
+            self.close_connection = True
+        self.end_headers()
+        self.wfile.write(b"ok")
+    do_GET = do_POST = answer
+    def log_message(self, *a): pass
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads, request_queue_size = True, 128
+    def handle_error(self, *a): pass  # blood-load drops connections when time runs out
+
+server = Server(("127.0.0.1", 0), Handler)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+base = f"http://127.0.0.1:{server.server_port}"
+
+def run(url, *args):
+    seen.clear()
+    p = subprocess.run([sys.argv[1], "--json", *args, url], capture_output=True, text=True, timeout=60)
+    return p.returncode, json.loads(p.stdout)
+
+code, r = run(base + "/", "-n", "503", "-c", "7", "-w", "3", "-X", "POST", "-H", "X-A: b: c", "-b", "hi")
+assert code == 0 and r["requests"] == len(seen) == 503, (code, r, len(seen))
+assert set(seen) == {("POST", "b: c", b"hi")}
+assert r["bytes"] == 1006 and r["connects"] == 7, r
+
+code, r = run(base + "/close", "-n", "50", "-c", "5")
+assert code == 0 and r["requests"] == len(seen) == r["connects"] == 50, r
+
+code, r = run(base + "/503", "-n", "10", "-c", "2")
+assert code == 1 and r["statuses"] == [{"name": "503", "count": 10}], r
+
+# 4 connections at 50 ms each can answer 80 a second, so at 40 a second nothing should queue...
+code, r = run(base + "/slow", "-d", "2", "-c", "4", "-r", "40")
+assert 70 <= r["requests"] <= 80 and 50 <= r["p50_ms"] < 90, r
+# ...and at 160 a second the queue has to show up as latency.
+code, r = run(base + "/slow", "-d", "2", "-c", "4", "-r", "160")
+assert r["p50_ms"] > 300, r
+
+server.shutdown()
+server.server_close()
+code, r = run(base + "/", "-n", "3", "-c", "1")
+assert code == 1 and r["requests"] == 0 and sum(e["count"] for e in r["errors"]) == 3, (code, r)
+print("e2e ok")

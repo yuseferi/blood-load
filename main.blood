@@ -1,0 +1,135 @@
+/// `blood-load`: how many requests a second an HTTP server answers, and how fast.
+namespace load
+
+/// Load-test an HTTP server. Exits 1 when a request fails or gets a 4xx or 5xx answer.
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "c", value_name: "N", help: "Connections to keep busy", default: "50")
+    connections: u64,
+    @cli.Command(short: "d", value_name: "SECONDS", help: "How long to run", default: "10")
+    duration: u64,
+    @cli.Command(short: "n", value_name: "N", help: "Send this many requests instead of running for a duration", default: "0")
+    requests: u64,
+    @cli.Command(short: "r", value_name: "N", help: "Send N requests a second in total; 0 sends as fast as answers arrive", default: "0")
+    rate: u64,
+    @cli.Command(short: "w", value_name: "N", help: "Worker threads; 0 uses a third of the cores, leaving room for a server on the same machine", default: "0")
+    workers: u64,
+    @cli.Command(short: "X", value_name: "METHOD", help: "Request method", default: "GET")
+    method: str,
+    @cli.Command(short: "H", value_name: "NAME: VALUE", help: "Add a request header; repeat for more")
+    header: Vec<str>,
+    @cli.Command(short: "b", value_name: "TEXT", help: "Request body", default: "")
+    body: str,
+    @cli.Command(short: "t", value_name: "SECONDS", help: "Give up on a request after this long", default: "10")
+    timeout: u64,
+    @cli.Command(help: "Print the results as JSON")
+    json: bool,
+    @cli.Command(positional: true, help: "The address to test, such as http://localhost:8080/")
+    url: str,
+}
+
+/// A mistake in the arguments, or a server that cannot be tested at all.
+pub struct Refused { pub why: str }
+
+/// `"Name: value"` as its two parts.
+pub fn header(line: str) -> (str, str) fails { Refused } {
+    let at = line.find(":") ?? fail Refused { why: "header \"$line\" is not NAME: VALUE" }
+    (line[..at].trim(), line[at + 1..].trim())
+}
+
+pub fn method(name: str) -> http.Method fails { Refused } {
+    for m in [http.Method.Get, http.Method.Head, http.Method.Post, http.Method.Put, http.Method.Delete, http.Method.Patch, http.Method.Options] {
+        if http.method_name(m) == name { return m }
+    }
+    fail Refused { why: "unsupported method $name" }
+}
+
+/// The host in `url`, without brackets or port.
+pub fn host(url: str) -> str {
+    let start = (url.find("://") ?? 0) + 3
+    let rest = url[start..]
+    if rest.starts_with("[") { return rest[1..(rest.find("]") ?? rest.len())].clone() }
+    let end = rest.len()
+    for stop in ["/", "?", "#", ":"] {
+        end = std.num.min(end, rest.find(stop) ?? end)
+    }
+    rest[..end].clone()
+}
+
+priv fn roots(url: str) -> Option<std.sync.Shared<tls.TrustStore>> needs { std.sys.TlsRoots } fails { Refused } {
+    if !url.starts_with("https://") { return Option.None }
+    let store = try { tls.TrustStore.system()? } catch { e => fail Refused { why: "cannot read the system's certificates: $e" } }
+    Option.Some(std.sync.Shared.new(store))
+}
+
+/// One worker's share of the run, with its failures in words.
+priv fn work(p: Plan, first: u64, conns: u64, step_ns: u64, limit: u64, trust: Option<std.sync.Shared<tls.TrustStore>>) -> Tally
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Refused }
+{
+    try { run_worker(p, first, conns, step_ns, limit, trust)? } catch {
+        std.sys.IoError { kind, path } => fail Refused { why: "$path: $kind" },
+        Refused { why } => fail Refused { why },
+    }
+}
+
+/// Runs the test `a` describes and reports what happened.
+pub fn run(a: Args) -> Report
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup }
+    fails { Refused }
+{
+    if !a.url.starts_with("http://") && !a.url.starts_with("https://") { fail Refused { why: "the address must start with http:// or https://" } }
+    if a.connections == 0 { fail Refused { why: "--connections must be at least 1" } }
+    if a.timeout == 0 { fail Refused { why: "--timeout must be at least 1" } }
+    if a.requests == 0 && a.duration == 0 { fail Refused { why: "--duration must be at least 1" } }
+    for (name, v, most) in [("connections", a.connections, 100_000u64), ("duration", a.duration, 1_000_000), ("timeout", a.timeout, 1_000_000), ("rate", a.rate, 100_000_000)] {
+        if v > most { fail Refused { why: "--$name can be at most $most" } }
+    }
+    let headers: Vec<(str, str)> = []
+    for h in a.header { headers.push(header(h)?) }
+    let wanted = if a.workers > 0 { a.workers } else { std.tasks.Tasks.width() / 3 }
+    let workers = std.num.max(1, std.num.min(wanted, a.connections))
+    let every_ns = if a.rate > 0 { a.connections * 1_000_000_000 / a.rate } else { 0 }
+    let step_ns = if a.rate > 0 { 1_000_000_000 / a.rate } else { 0 }
+    let addrs = try { http.HostLookup.resolve(host(a.url))? } catch { _ => fail Refused { why: "cannot find the host ${host(a.url)}" } }
+    let t0 = std.sys.Clock.now()
+    let plan = Plan {
+        url: a.url.clone(), method: method(a.method)?, headers, body: a.body.clone(), addrs, timeout_ms: a.timeout * 1000, every_ns,
+        deadline_ns: if a.requests > 0 { 0 } else { t0 + a.duration * 1_000_000_000 },
+    }
+    let total = Tally.new()
+    let done: Vec<Result<Tally, Refused>> = []
+    let _ = request(plan)?
+    let trust = roots(a.url)?
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Result<Tally, Refused>, std.tasks.NoError>>()
+        let first: u64 = 0
+        for w in 0..workers {
+            let conns = a.connections / workers + if w < a.connections % workers { 1 } else { 0 }
+            let limit = if a.requests == 0 { std.u64.MAX } else { a.requests / workers + if w < a.requests % workers { 1 } else { 0 } }
+            let from = first
+            tasks.push_linear(fork { try work(plan, from, conns, step_ns, limit, trust) })
+            first += conns
+        }
+        std.Vec.drain_with(move tasks) { move t => done.push(std.tasks.Task.join_ok(move t)) }
+    }
+    if move trust is .Some(t) { std.sync.Shared.release(move t) }
+    for d in move done { total.merge(d?) }
+    report(total, a.url, a.connections, workers, std.sys.Clock.now() - t0)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        try {
+            let a = cli.parse_versioned<Args>("blood-load", "0.1.0", std.os.args())?
+            let r = run(a)?
+            std.sys.Stdio.write_out(if a.json { "${std.json.encode(r)}\n" } else { render(r) })?
+            let bad = r.errors.len() > 0 || r.requests == 0
+            for s in r.statuses { if s.name >= "400" { bad = true } }
+            if bad { 1 } else { 0 }
+        } catch {
+            Refused { why } => { std.sys.Stdio.eprintln("blood-load: $why"); 2 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("blood-load: $path: $kind"); 2 },
+            u => cli.report(u),
+        }
+    }
+}

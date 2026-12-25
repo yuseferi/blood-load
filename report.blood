@@ -1,0 +1,89 @@
+namespace load
+
+@derive(std.Json)
+pub struct Count { pub name: str, pub count: u64 }
+
+/// A run's results, in the shape `--json` prints. Latencies are in milliseconds.
+@derive(std.Json)
+pub struct Report {
+    pub url: str,
+    pub connections: u64,
+    pub workers: u64,
+    pub seconds: f64,
+    pub requests: u64,
+    pub requests_per_second: f64,
+    pub bytes: u64,
+    pub mean_ms: f64,
+    pub min_ms: f64,
+    pub p50_ms: f64,
+    pub p90_ms: f64,
+    pub p99_ms: f64,
+    pub p999_ms: f64,
+    pub max_ms: f64,
+    pub connects: u64,
+    pub unfinished: u64,
+    pub statuses: Vec<Count>,
+    pub errors: Vec<Count>,
+}
+
+priv fn ms(ns: u64) -> f64 { ns.to_f64() / 1_000_000.0 }
+
+pub fn report(t: Tally, url: str, connections: u64, workers: u64, elapsed_ns: u64) -> Report {
+    let h = t.latency
+    let seconds = elapsed_ns.to_f64() / 1_000_000_000.0
+    let statuses: Vec<Count> = []
+    for (s, count) in t.statuses.entries() { statuses.push(Count { name: "$s", count }) }
+    let errors: Vec<Count> = []
+    for (e, count) in t.errors.entries() { errors.push(Count { name: e.clone(), count }) }
+    statuses.sort_by { a, b => Ord.cmp(a.name, b.name) }
+    errors.sort_by { a, b => Ord.cmp(b.count, a.count) }
+    Report {
+        url: url.clone(), connections, workers, seconds,
+        requests: h.count,
+        requests_per_second: if seconds > 0.0 { h.count.to_f64() / seconds } else { 0.0 },
+        bytes: t.bytes,
+        mean_ms: if h.count > 0 { ms(h.sum / h.count) } else { 0.0 },
+        min_ms: ms(h.min), p50_ms: ms(h.percentile(500)), p90_ms: ms(h.percentile(900)),
+        p99_ms: ms(h.percentile(990)), p999_ms: ms(h.percentile(999)), max_ms: ms(h.max),
+        connects: t.dials, unfinished: t.unfinished, statuses, errors,
+    }
+}
+
+/// `v` with `places` decimals.
+pub fn fixed(v: f64, places: u64) -> str {
+    let scale: u64 = 1
+    for _ in 0..places { scale *= 10 }
+    let n = (v * scale.to_f64() + 0.5).to_u64()
+    if places == 0 { return "$n" }
+    let frac = "${n % scale}"
+    while frac.len() < places { frac = "0$frac" }
+    "${n / scale}.$frac"
+}
+
+priv fn size(bytes: u64) -> str {
+    let v = bytes.to_f64()
+    if bytes < 1024 { "$bytes B" }
+    else if bytes < 1_048_576 { "${fixed(v / 1024.0, 1)} KiB" }
+    else if bytes < 1_073_741_824 { "${fixed(v / 1_048_576.0, 1)} MiB" }
+    else { "${fixed(v / 1_073_741_824.0, 2)} GiB" }
+}
+
+pub fn render(r: Report) -> str {
+    let out = "${r.url}\n${r.connections} connections, ${r.workers} workers, ${fixed(r.seconds, 2)} s\n\n"
+    out.push("  Requests   ${r.requests}  (${fixed(r.requests_per_second, 0)}/s)\n")
+    out.push("  Body data  ${size(r.bytes)}\n")
+    out.push("  Connects   ${r.connects}\n\n")
+    if r.requests > 0 {
+        out.push("  Latency (ms)\n")
+        for (name, v) in [("mean", r.mean_ms), ("min", r.min_ms), ("50%", r.p50_ms), ("90%", r.p90_ms), ("99%", r.p99_ms), ("99.9%", r.p999_ms), ("max", r.max_ms)] {
+            let pad = name.clone()
+            while pad.len() < 9 { pad.push(" ") }
+            out.push("    $pad${fixed(v, 3)}\n")
+        }
+        out.push("\n")
+    }
+    for s in r.statuses { out.push("  Status ${s.name}  ${s.count}\n") }
+    for e in r.errors { out.push("  Error  ${e.count}  ${e.name}\n") }
+    if r.unfinished > 0 { out.push("  ${r.unfinished} requests had no answer yet when time ran out; they are not counted above\n") }
+    out
+}

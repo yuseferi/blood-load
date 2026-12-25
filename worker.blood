@@ -1,0 +1,222 @@
+namespace load
+
+/// How long a connection rests after a transport failure, so a dead server is not hammered.
+priv const PAUSE_NS: u64 = 10_000_000
+
+/// What every worker sends, and until when.
+pub struct Plan {
+    pub url: str,
+    pub method: http.Method,
+    pub headers: Vec<(str, str)>,
+    pub body: str,
+    pub addrs: Vec<str>,
+    pub timeout_ms: u64,
+    /// Nanoseconds between two requests on one connection; 0 sends the next as soon as one finishes.
+    pub every_ns: u64,
+    /// Clock reading to stop at; 0 runs until the request count is used up.
+    pub deadline_ns: u64,
+}
+
+/// What one worker saw. Workers' tallies are merged into one for the report.
+pub struct Tally {
+    pub latency: Histogram,
+    pub bytes: u64,
+    pub statuses: Map<u16, u64>,
+    pub errors: Map<str, u64>,
+    pub dials: u64,
+    /// Requests still waiting for an answer at the deadline. They have no latency to record.
+    pub unfinished: u64,
+}
+
+/// A connection's current request. `due_ns` is when it should start and `start_ns` is what its latency counts from.
+@derive(Copy)
+priv struct Conn { due_ns: u64, start_ns: u64, waiting: bool, status: u16, bytes: u64 }
+
+pub fn Tally.new() -> Tally {
+    Tally { latency: Histogram.new(), bytes: 0, statuses: Map.new(), errors: Map.new(), dials: 0, unfinished: 0 }
+}
+
+pub fn Tally.merge(mut t: Tally, other: Tally) {
+    t.latency.merge(other.latency)
+    t.bytes += other.bytes
+    t.dials += other.dials
+    t.unfinished += other.unfinished
+    for (k, n) in other.statuses.entries() { t.statuses.insert(k, (t.statuses.lookup(k) ?? 0) + n) }
+    for (k, n) in other.errors.entries() { t.errors.insert(k.clone(), (t.errors.lookup(k) ?? 0) + n) }
+}
+
+pub fn Tally.failures(t: Tally) -> u64 {
+    let n: u64 = 0
+    for (_, c) in t.errors.entries() { n += c }
+    n
+}
+
+/// The request a plan describes, or why it is not a valid one.
+pub fn request(p: Plan) -> http.ClientRequest fails { Refused } {
+    let t = p.timeout_ms
+    let r = http.ClientRequest.new(p.method, p.url)
+        .with_timeout(http.ClientTimeout { connect_ms: t, headers_ms: t, total_ms: t, idle_ms: t })
+    for (name, value) in p.headers { r = try { (move r).with_added_header(name, value)? } catch { e => fail Refused { why: "invalid header: $e" } } }
+    if p.body.len() > 0 { r = (move r).with_text_body(p.body) }
+    r
+}
+
+priv fn prepare(p: Plan, cfg: http.ClientReactorConfig, roots: Option<std.sync.Shared<tls.TrustStore>>) -> http.PreparedOpen fails { Refused } {
+    let r = request(p)?
+    let share: Option<std.sync.Shared<tls.TrustStore>> = if roots is .Some(s) { Option.Some(s.share()) } else { Option.None }
+    try { cfg.prepare_request_shared(move r, move share, p.addrs)? } catch { e => fail Refused { why: e.describe() } }
+}
+
+priv fn key(slot: u32, gen: u32) -> u64 { slot.to_u64() * 4_294_967_296 + gen.to_u64() }
+
+/// Keeps `conns` connections busy with the plan's request until its deadline or `limit` requests.
+/// `first` is the first connection's number across all workers, which spaces out a paced start.
+pub fn run_worker(p: Plan, first: u64, conns: u64, step_ns: u64, limit: u64, roots: Option<std.sync.Shared<tls.TrustStore>>) -> Tally
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, Refused }
+{
+    let cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+        .with_max_idle_per_host(conns)
+        .with_max_idle_total(conns)
+    let tally = Tally.new()
+    let core = http.ClientReactorCore.open(cfg)?
+    let begin = std.sys.Clock.now()
+    let state: Vec<Conn> = []
+    let bodies: Vec<Option<http.BodyHandle>> = Vec.new_linear<Option<http.BodyHandle>>()
+    for i in 0..conns {
+        state.push(Conn { due_ns: begin + (first + i) * step_ns, start_ns: 0, waiting: true, status: 0, bytes: 0 })
+        bodies.push_linear(Option.None)
+    }
+    let tickets: Map<u64, u64> = Map.new()
+    let sent: u64 = 0
+    let broken = ""
+    while broken == "" {
+        let now = std.sys.Clock.now()
+        if p.deadline_ns > 0 && now >= p.deadline_ns { break }
+        let wake: u64 = if p.deadline_ns > 0 { p.deadline_ns } else { now + 1_000_000_000 }
+        if sent < limit {
+            for i in 0..conns {
+                if !state[i].waiting || sent >= limit { continue }
+                if state[i].due_ns > now {
+                    if state[i].due_ns < wake { wake = state[i].due_ns }
+                    continue
+                }
+                let ready = try prepare(p, cfg, roots)
+                let prep = match move ready {
+                    .Ok(r) => r,
+                    .Err(Refused { why }) => { broken = why; break }
+                }
+                if state[i].start_ns == 0 { state[i].start_ns = now }
+                state[i].waiting = false
+                state[i].status = 0
+                state[i].bytes = 0
+                let t = core.submit_open(move prep, now)
+                tickets.insert(key(t.slot, t.gen), i)
+                sent += 1
+            }
+            if broken != "" { break }
+        } else if tickets.len() == 0 { break }
+        let nap = if core.has_events() || wake <= now { 0 } else { wake - now }
+        let _ = try { core.poll_once(Option.Some(nap))? } catch {
+            std.sys.IoError { kind, path } => { broken = "cannot wait for the network: $path $kind"; break }
+        }
+        let events = core.take_events()
+        let at = std.sys.Clock.now()
+        for ev in move events {
+            match move ev {
+                http.ReactorEvent.Opened { slot, gen, response } => {
+                    let (status, headers, body) = http.OpenedResponse.into_parts(move response)
+                    let _ = headers
+                    if tickets.lookup(key(slot, gen)) is .Some(i) {
+                        state[i].status = status
+                        let _ = core.submit_read(body, 65536, at)
+                        let old = std.mem.replace<Option<http.BodyHandle>>(mut bodies[i], Option.Some(move body))
+                        if move old is .Some(b) { let _ = core.submit_close(move b, true, at) }
+                    } else {
+                        let _ = core.submit_close(move body, true, at)
+                    }
+                }
+                http.ReactorEvent.ReadDone { slot, gen, chunk } => {
+                    let k = key(slot, gen)
+                    let .Some(i) = tickets.lookup(k) else { continue }
+                    state[i].bytes += chunk.data.len()
+                    let held = std.mem.replace<Option<http.BodyHandle>>(mut bodies[i], Option.None)
+                    if move held is .Some(b) {
+                        if chunk.done {
+                            let _ = core.submit_close(move b, false, at)
+                        } else {
+                            let _ = core.submit_read(b, 65536, at)
+                            let old = std.mem.replace<Option<http.BodyHandle>>(mut bodies[i], Option.Some(move b))
+                            if move old is .Some(o) { let _ = core.submit_close(move o, true, at) }
+                        }
+                    }
+                    if chunk.done {
+                        let _ = tickets.remove(k)
+                        tally.latency.add(at - state[i].start_ns)
+                        tally.bytes += state[i].bytes
+                        let s = state[i].status
+                        tally.statuses.insert(s, (tally.statuses.lookup(s) ?? 0) + 1)
+                        next(mut state[i], p.every_ns, at)
+                    }
+                }
+                http.ReactorEvent.OpenFailed { slot, gen, err, retryable_stale } => {
+                    if tickets.remove(key(slot, gen)) is .Some(i) {
+                        if retryable_stale {
+                            // The server closed an idle kept-alive connection: send the same request on a new one.
+                            state[i].waiting = true
+                            sent -= 1
+                        } else {
+                            failed(mut tally, err)
+                            next(mut state[i], p.every_ns, at)
+                            if state[i].due_ns < at + PAUSE_NS { state[i].due_ns = at + PAUSE_NS }
+                        }
+                    }
+                }
+                http.ReactorEvent.ReadFailed { slot, gen, err } => {
+                    if tickets.remove(key(slot, gen)) is .Some(i) {
+                        let held = std.mem.replace<Option<http.BodyHandle>>(mut bodies[i], Option.None)
+                        if move held is .Some(b) { let _ = core.submit_close(move b, true, at) }
+                        failed(mut tally, err)
+                        next(mut state[i], p.every_ns, at)
+                        if state[i].due_ns < at + PAUSE_NS { state[i].due_ns = at + PAUSE_NS }
+                    }
+                }
+                http.ReactorEvent.Closed { slot: _, gen: _ } => {}
+            }
+        }
+    }
+    tally.unfinished = tickets.len()
+    tally.dials = core.dials()
+    let end = std.sys.Clock.now()
+    std.Vec.drain_with<Option<http.BodyHandle>>(move bodies) { move b =>
+        if move b is .Some(h) { let _ = core.submit_close(move h, true, end) }
+    }
+    core.shutdown()
+    if broken != "" { fail Refused { why: broken } }
+    tally
+}
+
+/// Schedules a connection's next request. In a paced run, a request that a slow answer held up
+/// counts its latency from when it was due, so the wait the server caused is not hidden.
+priv fn next(mut c: Conn, every_ns: u64, now: u64) {
+    c.waiting = true
+    c.due_ns = if every_ns == 0 { now } else { c.due_ns + every_ns }
+    c.start_ns = if every_ns > 0 && c.due_ns <= now { c.due_ns } else { 0 }
+}
+
+priv fn failed(mut t: Tally, err: http.ClientError) {
+    let why = match err {
+        http.ClientError.Request { method: _, url: _, kind } => match kind {
+            http.RequestError.Connect { detail } => "cannot connect: $detail",
+            http.RequestError.Timeout { phase: _ } => "timed out",
+            http.RequestError.Transport { detail } => "connection broke: $detail",
+            http.RequestError.Tls { kind: _, detail } => "TLS: $detail",
+            other => "$other",
+        },
+        http.ClientError.Response { method: _, url: _, status: _, headers: _, body: _, kind } => "bad response: $kind",
+    }
+    let n = t.errors.lookup(why) ?? 0
+    t.errors.insert(why, n + 1)
+}
