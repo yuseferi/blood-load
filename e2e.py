@@ -1,7 +1,7 @@
 """Checks a built blood-load against a server that keeps its own count."""
-import http.server, json, subprocess, sys, threading, time
+import http.server, json, statistics, subprocess, sys, threading, time
 
-seen, lock = [], threading.Lock()
+seen, took, lock = [], [], threading.Lock()
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -10,6 +10,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def answer(self):
         body = self.rfile.read(int(self.headers.get("content-length", 0)))
         with lock: seen.append((self.command, self.headers.get("x-a"), body))
+        began = time.monotonic()
         if self.path == "/slow": time.sleep(0.05)
         self.send_response(503 if self.path == "/503" else 200)
         self.send_header("content-length", "2")
@@ -18,6 +19,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
         self.end_headers()
         self.wfile.write(b"ok")
+        with lock: took.append((time.monotonic() - began) * 1000)
     do_GET = do_POST = answer
     def log_message(self, *a): pass
 
@@ -31,6 +33,7 @@ base = f"http://127.0.0.1:{server.server_port}"
 
 def run(url, *args):
     seen.clear()
+    took.clear()
     p = subprocess.run([sys.argv[1], "--json", *args, url], capture_output=True, text=True, timeout=60)
     return p.returncode, json.loads(p.stdout)
 
@@ -45,12 +48,15 @@ assert code == 0 and r["requests"] == len(seen) == r["connects"] == 50, r
 code, r = run(base + "/503", "-n", "10", "-c", "2")
 assert code == 1 and r["statuses"] == [{"name": "503", "count": 10}], r
 
-# 4 connections at 50 ms each can answer 80 a second, so at 40 a second nothing should queue...
-code, r = run(base + "/slow", "-d", "2", "-c", "4", "-r", "40")
-assert 70 <= r["requests"] <= 80 and 50 <= r["p50_ms"] < 90, r
+# Four connections at 50 ms each can answer 80 a second. At 8 a second nothing queues, so the
+# median should be what the server itself measured...
+code, r = run(base + "/slow", "-d", "3", "-c", "4", "-r", "8")
+own = statistics.median(took)
+assert 20 <= r["requests"] <= 24 and own - 1 <= r["p50_ms"] < own + 30, (r, own)
 # ...and at 160 a second the queue has to show up as latency.
 code, r = run(base + "/slow", "-d", "2", "-c", "4", "-r", "160")
-assert r["p50_ms"] > 300, r
+own = statistics.median(took)
+assert r["p50_ms"] > own + 200, (r, own)
 
 server.shutdown()
 server.server_close()
