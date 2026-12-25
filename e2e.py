@@ -5,6 +5,8 @@ seen, lock = [], threading.Lock()
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # Headers and body go out in two writes, which Linux would otherwise hold apart by 40 ms.
+    disable_nagle_algorithm = True
     def answer(self):
         body = self.rfile.read(int(self.headers.get("content-length", 0)))
         with lock: seen.append((self.command, self.headers.get("x-a"), body))
