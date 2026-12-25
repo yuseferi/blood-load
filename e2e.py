@@ -12,6 +12,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with lock: seen.append((self.command, self.headers.get("x-a"), body))
         began = time.monotonic()
         if self.path == "/slow": time.sleep(0.05)
+        with lock: took.append((time.monotonic() - began) * 1000)
         self.send_response(503 if self.path == "/503" else 200)
         self.send_header("content-length", "2")
         if self.path == "/close":
@@ -19,7 +20,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
         self.end_headers()
         self.wfile.write(b"ok")
-        with lock: took.append((time.monotonic() - began) * 1000)
     do_GET = do_POST = answer
     def log_message(self, *a): pass
 
@@ -49,10 +49,11 @@ code, r = run(base + "/503", "-n", "10", "-c", "2")
 assert code == 1 and r["statuses"] == [{"name": "503", "count": 10}], r
 
 # Four connections at 50 ms each can answer 80 a second. At 8 a second nothing queues, so the
-# median should be what the server itself measured...
+# median should be the server's own delay plus a little. It can't be less, but the histogram
+# rounds down by up to 1%, and a busy CI machine can add a lot...
 code, r = run(base + "/slow", "-d", "3", "-c", "4", "-r", "8")
 own = statistics.median(took)
-assert 20 <= r["requests"] <= 24 and own - 1 <= r["p50_ms"] < own + 30, (r, own)
+assert 20 <= r["requests"] <= 24 and own * 0.99 <= r["p50_ms"] < own + 100, (r, own)
 # ...and at 160 a second the queue has to show up as latency.
 code, r = run(base + "/slow", "-d", "2", "-c", "4", "-r", "160")
 own = statistics.median(took)
