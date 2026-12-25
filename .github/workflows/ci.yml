@@ -17,6 +17,7 @@ jobs:
       - uses: anomalyco/blood/.github/actions/setup-blood@e165c00f202f60da3de0d61bb2d003d487912325
         with:
           token: ${{ github.token }}
+      - run: blood pkg fetch
       - run: blood lint
       - run: blood check
       - run: blood test

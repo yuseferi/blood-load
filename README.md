@@ -32,6 +32,7 @@ Needs Blood 0.0.22.
 
 ```sh
 git clone https://github.com/yuseferi/blood-load && cd blood-load
+blood pkg fetch
 blood build -o blood-load
 ```
 
